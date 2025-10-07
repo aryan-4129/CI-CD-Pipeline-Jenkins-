@@ -1,0 +1,384 @@
+pipeline{
+    agent any 
+    
+    environment{
+        SSH_CREDENTIALS_ID='.35-ssh-pass'
+        GIT_CREDENTIALS_ID='merchant-jenkins'
+        TARGET_SERVER_IP=''
+        MERCHANT_UI_IMG = 'merchant-ui'
+        MERCHANT_UI_PORT = '6000-6015'
+        BACKOFFICE_IMG = 'backoffice-ui'
+        BACKOFFICE_PORT = '5000-5011'
+        MIG2_IMG = 'migration-2'
+        MIG2_PORT = '11002'
+        MIG1_IMG = 'migration-1'
+        MIG1_PORT = '11001'
+    }
+    
+    stages{
+        stage('Git Clone all the services'){
+            steps {
+                script {
+                    withCredentials([
+                        usernamePassword(
+                            credentialsId: SSH_CREDENTIALS_ID,
+                            usernameVariable: 'SSH_USER',
+                            passwordVariable: 'SSH_PASS'
+                        ),
+                        usernamePassword(
+                            credentialsId: GIT_CREDENTIALS_ID,
+                            usernameVariable: 'GIT_USER',
+                            passwordVariable: 'GIT_PASS'
+                        )
+                    ]) {
+                        sh """
+                           sshpass -p $SSH_PASS ssh  -o StrictHostKeyChecking=no -p 5478 $SSH_USER@$TARGET_SERVER_IP '
+                              set -e 
+                              
+                              echo "Cloning merchant backend services"
+                              rm -rf ~/merchantBackend && mkdir -p ~/merchantBackend
+                              cd ~/merchantBackend
+                              git clone https://$GIT_USER:$GIT_PASS@bitbucket.org/axieva/airtime_scripts.git .
+                              git checkout anupam
+                              echo "Building the jar"
+                              mvn clean package -DskipTests
+                              cd ..
+                              
+                              echo "Cloning migration 1 "
+                              rm -rf ~/migration-1 && mkdir -p ~/migration-1
+                              cd ~/migration-1
+                              git clone https://$GIT_USER:$GIT_PASS@bitbucket.org/axieva/airtime_scripts.git .
+                              git checkout Migration-1
+                              echo "Building the jar"
+                              mvn clean package -DskipTests
+                              cd ..
+                              
+                              echo "Cloning migration 2 "
+                              rm -rf ~/migration-2 && mkdir -p ~/migration-2
+                              cd ~/migration-2
+                              git clone https://$GIT_USER:$GIT_PASS@bitbucket.org/axieva/airtime_scripts.git .
+                              git checkout Migration-2
+                              echo "Building the jar"
+                              mvn clean package -DskipTests
+                              cd ..
+                              
+                              echo "Cloning merchant-ui "
+                              rm -rf ~/merchant-ui && mkdir -p ~/merchant-ui
+                              cd ~/merchant-ui
+                              git clone https://$GIT_USER:$GIT_PASS@bitbucket.org/axieva/airtime_scripts.git .
+                              git checkout shailesh-merchant
+                              cd ..
+                              
+                              echo "Cloning backoffice-ui "
+                              rm -rf ~/backoffice-ui && mkdir -p ~/backoffice-ui
+                              cd ~/backoffice-ui
+                              git clone https://$GIT_USER:$GIT_PASS@bitbucket.org/axieva/airtime_scripts.git .
+                              git checkout shailesh-boNew
+                              cd ..
+                              
+                            '
+                        """
+                    }
+                }
+            }
+        }
+        stage('Deploying all services parallel'){
+            parallel{
+                stage('Deploy backend services'){
+                    steps{
+                       script{
+                            withCredentials([
+                                usernamePassword(
+                                    credentialsId:SSH_CREDENTIALS_ID,
+                                    usernameVariable:'SSH_USER',
+                                    passwordVariable:'SSH_PASS'
+                                )
+                            ]){
+                                def MicroServices=[
+                                    [
+                                         name : 'auth-service',
+                                         port : 9023,
+                                         env  : [
+                                            "SPRING_DATASOURCE_URL=jdbc:oracle:thin:@172.16.129.87:1521/XEPDB1",
+                                            "SPRING_DATASOURCE_USERNAME=aryan",
+                                            "SPRING_DATASOURCE_PASSWORD=Aryan_123", 
+                                            "SPRING_DATASOURCE_DRIVER-CLASS-NAME=oracle.jdbc.OracleDriver"
+                                         ]
+                                    ],
+                                    [
+                                        name : 'merchant-onboard',
+                                        port : 9008,
+                                        env  : [
+                                            "SPRING_DATA_MONGODB_URI=mongodb://localhost:27017/merchant",
+                                            "SPRING_DATASOURCE_URL=jdbc:oracle:thin:@172.16.129.87:1521/XEPDB1",
+                                            "SPRING_DATASOURCE_USERNAME=aryan",
+                                            "SPRING_DATASOURCE_PASSWORD=Aryan_123", 
+                                            "SPRING_DATASOURCE_DRIVER-CLASS-NAME=oracle.jdbc.OracleDriver"
+                                        ]
+                                    ],
+                                    [
+                                        name : 'payment-service',
+                                        port : 9004 ,
+                                        env : [
+                                            "SPRING_DATASOURCE_URL=jdbc:oracle:thin:@172.16.129.87:1521/XEPDB1",
+                                            "SPRING_DATASOURCE_USERNAME=aryan",
+                                            "SPRING_DATASOURCE_PASSWORD=Aryan_123", 
+                                            "SPRING_DATASOURCE_DRIVER-CLASS-NAME=oracle.jdbc.OracleDriver",
+                                            "SPRING_KAFKA_BOOTSTRAP_SERVERS=localhost:9092"
+                                        ]
+                                    ],
+                                    [
+                                        name : 'qrcode-lib-service' ,
+                                        port : 9001 ,
+                                        env: [
+                                            "SPRING_DATASOURCE_URL=jdbc:mysql://localhost:3306/qrcode",
+                                            "SPRING_DATASOURCE_USERNAME=aryan",
+                                            "SPRING_DATASOURCE_PASSWORD=Aryan@123"
+                                        ]
+                                    ],
+                                    [
+                                        name : 'transaction-query-service',
+                                        port : 9027 ,
+                                        env : [
+                                            "SPRING_DATASOURCE_URL=jdbc:oracle:thin:@172.16.129.87:1521/XEPDB1",
+                                            "SPRING_DATASOURCE_USERNAME=aryan",
+                                            "SPRING_DATASOURCE_PASSWORD=Aryan_123",
+                                            "SPRING_DATASOURCE_DRIVER-CLASS-NAME=oracle.jdbc.OracleDriver"
+                                        ]
+                                    ]
+                                ]
+                                
+                                
+                                
+                                MicroServices.each{ service ->
+                                    def dockerfileContent = '''
+                                        FROM openjdk:17-jdk-slim
+                                        COPY target/*.jar app.jar
+                                        ENTRYPOINT ["java", "-jar", "/app.jar"]
+                                    '''.stripIndent().trim()
+                                    
+                                    def localDockerfile = "${service.name}.Dockerfile"
+                                    writeFile file: 'localDockerfile', text: dockerfileContent
+                                    
+                                    def envArgs = service.env.collect { "-e ${it}" }.join(" \\\n                ")
+                                    def previousBuildNumber = env.BUILD_NUMBER.toInteger() - 1
+                                    
+                                    sh """
+                                        echo "Deploying ${service.name}..."
+                                        
+                                        # Copy Dockerfile to remote service directory
+                                        sshpass -p "\$SSH_PASS" scp -P 5478 localDockerfile \$SSH_USER@\$TARGET_SERVER_IP:~/merchantBackend/${service.name}/Dockerfile
+        
+                                        sshpass -p "\$SSH_PASS" ssh -o StrictHostKeyChecking=no -p 5478 \$SSH_USER@\$TARGET_SERVER_IP '
+                                            set -e
+                                            echo "Processing service: ${service.name}..."
+                                            cd ~/merchantBackend/${service.name}
+                                            
+                                            echo "Restarting container..."
+                                            docker stop ${service.name} || true
+                                            docker rm ${service.name} || true
+                                            
+                                            echo "Deleting previous build image"
+                                            docker rmi -f ${service.name}:${previousBuildNumber} || true
+                                            
+                                            
+                                            echo "Building Docker image..."
+                                            docker build -t ${service.name}:${env.BUILD_NUMBER} .
+                                
+                                            docker run -d  --name ${service.name} \\
+                                            --network host \\
+                                            ${envArgs} \\
+                                            -p ${service.port}:${service.port} \\
+                                            ${service.name}:${env.BUILD_NUMBER}
+                                      '
+                                    """
+                                    
+                                    sh "rm -f ${localDockerfile}"
+                                }
+                                
+                                
+                            }
+                       }
+                    }
+                }
+                
+                stage('Deploy migration 1'){
+                    steps{
+                        script{
+                            withCredentials([
+                                usernamePassword(
+                                    credentialsId: SSH_CREDENTIALS_ID,
+                                    usernameVariable: 'SSH_USER',
+                                    passwordVariable: 'SSH_PASS'
+                                )
+                           ]){
+                               def dockerfileContent = '''
+                                FROM openjdk:17-jdk-slim
+                                COPY target/*.jar app.jar
+                                ENTRYPOINT ["java", "-jar", "/app.jar"]
+                               '''.stripIndent().trim()
+                              def previousBuildNumber = env.BUILD_NUMBER.toInteger() - 1
+                              writeFile file: 'Dockerfile', text: dockerfileContent
+                              
+                              sh """
+                                  sshpass -p "\$SSH_PASS" scp -P 5478 Dockerfile \$SSH_USER@\$TARGET_SERVER_IP:~/migration-1/Dockerfile
+                                  
+                                  sshpass -p "\$SSH_PASS" ssh -o StrictHostKeyChecking=no -p 5478 \$SSH_USER@\$TARGET_SERVER_IP '
+                                            set -e
+                                            echo "Processing Migration - 1"
+                                            cd ~/migration-1
+                                            
+                                            echo "Restarting container..."
+                                            docker stop ${MIG1_IMG} || true
+                                            docker rm ${MIG1_IMG} || true
+                                            
+                                            echo "Deleting previous build image"
+                                            docker rmi -f ${MIG1_IMG}:${previousBuildNumber} || true
+                                            
+                                            
+                                            echo "Building Docker image..."
+                                            docker build -t ${MIG1_IMG}:${env.BUILD_NUMBER} .
+                                
+                                            docker run -d  --name ${MIG1_IMG} \\
+                                            --network host \\
+                                            -e SPRING_DATA_MONGODB_URI=mongodb://localhost:27017/merchant \\
+                                            -e SPRING_KAFKA_BOOTSTRAP_SERVERS=localhost:9092 \\
+                                            -e SPRING_DATASOURCE_URL=jdbc:mysql://localhost:3306/merchant \\
+                                            -e SPRING_DATASOURCE_USERNAME=aryan \\
+                                            -e SPRING_DATASOURCE_PASSWORD=Aryan@123 \\
+                                            -p ${MIG1_PORT}:${MIG1_PORT} \\
+                                            ${MIG1_IMG}:${env.BUILD_NUMBER}
+                                      '
+                                      rm -rf Dockerfile || true
+                                """
+                           }
+                        }
+                    }
+                }
+                
+                stage('Deploy migration 2'){
+                    steps{
+                        script{
+                            withCredentials([
+                                usernamePassword(
+                                    credentialsId: SSH_CREDENTIALS_ID,
+                                    usernameVariable: 'SSH_USER',
+                                    passwordVariable: 'SSH_PASS'
+                                )
+                           ]){
+                               def dockerfileContent = '''
+                                FROM openjdk:17-jdk-slim
+                                COPY target/*.jar app.jar
+                                ENTRYPOINT ["java", "-jar", "/app.jar"]
+                               '''.stripIndent().trim()
+                              def previousBuildNumber = env.BUILD_NUMBER.toInteger() - 1
+                              writeFile file: 'Dockerfile', text: dockerfileContent
+                              
+                              sh """
+                                  sshpass -p "\$SSH_PASS" scp -P 5478 Dockerfile \$SSH_USER@\$TARGET_SERVER_IP:~/migration-2/Dockerfile
+                                  
+                                  sshpass -p "\$SSH_PASS" ssh -o StrictHostKeyChecking=no -p 5478 \$SSH_USER@\$TARGET_SERVER_IP '
+                                            set -e
+                                            echo "Processing Migration - 2"
+                                            cd ~/migration-2
+                                            
+                                            echo "Restarting container..."
+                                            docker stop ${MIG2_IMG} || true
+                                            docker rm ${MIG2_IMG} || true
+                                            
+                                            echo "Deleting previous build image"
+                                            docker rmi -f ${MIG2_IMG}:${previousBuildNumber} || true
+                                            
+                                            
+                                            echo "Building Docker image..."
+                                            docker build -t ${MIG2_IMG}:${env.BUILD_NUMBER} .
+                                
+                                            docker run -d  --name ${MIG2_IMG} \\
+                                            --network host \\
+                                            -e SPRING_DATA_MONGODB_URI=mongodb://localhost:27017/merchant \\
+                                            -e SPRING_KAFKA_BOOTSTRAP_SERVERS=localhost:9092 \\
+                                            -e SPRING_DATASOURCE_URL=jdbc:mysql://localhost:3306/merchant \\
+                                            -e SPRING_DATASOURCE_USERNAME=aryan \\
+                                            -e SPRING_DATASOURCE_PASSWORD=Aryan@123 \\
+                                            -p ${MIG2_PORT}:${MIG2_PORT} \\
+                                            ${MIG2_IMG}:${env.BUILD_NUMBER}
+                                      '
+                                      rm -rf Dockerfile || true
+                                """
+                           }
+                        }
+                    }
+                }
+                
+                stage('Deploy merchant-ui'){
+                    steps{
+                        script{
+                            withCredentials([
+                                usernamePassword(
+                                    credentialsId: SSH_CREDENTIALS_ID,
+                                    usernameVariable: 'SSH_USER',
+                                    passwordVariable: 'SSH_PASS'
+                                )
+                            ]) {
+                            def previousBuildNumber = env.BUILD_NUMBER.toInteger() - 1
+                            sh """
+                                   sshpass -p $SSH_PASS ssh  -o StrictHostKeyChecking=no -p 5478 $SSH_USER@$TARGET_SERVER_IP '
+                                      set -e 
+                                      echo "Building and Running docker image"
+                                      
+                                      cd ~/merchant-ui
+                                      
+                                      docker stop $MERCHANT_UI_IMG || true
+                                      docker rm $MERCHANT_UI_IMG || true
+                                      
+                                      docker rmi -f $MERCHANT_UI_IMG:$previousBuildNumber || true
+                                      
+                                      docker build -t $MERCHANT_UI_IMG:${env.BUILD_NUMBER}  .
+                                      
+                                      docker run -d --name $MERCHANT_UI_IMG  -p $MERCHANT_UI_PORT:$MERCHANT_UI_PORT $MERCHANT_UI_IMG:${env.BUILD_NUMBER}
+                                   '
+                                   echo "Repo cloned in shaileshMerchant folder"
+                                """
+                            }
+                        }
+                    }
+                }
+                
+                stage('Deploy backoffice-ui'){
+                    steps{
+                        script{
+                            withCredentials([
+                                usernamePassword(
+                                    credentialsId: SSH_CREDENTIALS_ID,
+                                    usernameVariable: 'SSH_USER',
+                                    passwordVariable: 'SSH_PASS'
+                                )
+                            ]) {
+                            def previousBuildNumber = env.BUILD_NUMBER.toInteger() - 1
+                            sh """
+                                   sshpass -p $SSH_PASS ssh  -o StrictHostKeyChecking=no -p 5478 $SSH_USER@$TARGET_SERVER_IP '
+                                      set -e 
+                                      echo "Building and Running docker image"
+                                      
+                                      cd ~/backoffice-ui
+                                      
+                                      docker stop $BACKOFFICE_IMG || true
+                                      docker rm $BACKOFFICE_IMG || true
+                                      
+                                      docker rmi -f $BACKOFFICE_IMG  || true
+                                      
+                                      docker build -t $BACKOFFICE_IMG:$previousBuildNumber  .
+                                      
+                                      docker run -d --name $BACKOFFICE_IMG  -p $BACKOFFICE_PORT:$BACKOFFICE_PORT $BACKOFFICE_IMG:${env.BUILD_NUMBER}
+                                   '
+                                   echo "Repo cloned in backoffice-ui folder"
+                                """
+                            }
+                        }
+                    }
+                }
+            }
+            
+        }
+    }
+}
